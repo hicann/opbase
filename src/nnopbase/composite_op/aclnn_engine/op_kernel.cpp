@@ -436,6 +436,24 @@ aclnnStatus OpKernelBin::InitFunctionHandle(bool isLaunchWithTilingKey, uint64_t
     return funcHandleWithKernelName_[currDevId_].InitVar(f);
 }
 
+aclrtFuncHandle OpKernelBin::GetFuncHandle(uint64_t tilingKey)
+{
+    // OpKernelBin 被所有下发线程共享：其他线程会持 funcHandleMutex_ 向 funcHandleWithTilingKey_ 插入新 key（可能
+    // rehash），失败恢复路径也会在锁内重置并重写句柄，取句柄必须与这两者互斥
+    const std::lock_guard<std::mutex> lock(funcHandleMutex_);
+    if (!isFatbin_) {
+        return funcHandleWithKernelName_[currDevId_].GetVar();
+    }
+    // 用 find 而非 operator[]：operator[] 在 key 不存在时会插入一个句柄未初始化的默认对象
+    auto& funcHandles = funcHandleWithTilingKey_[currDevId_];
+    auto iter = funcHandles.find(tilingKey);
+    OP_CHECK(iter != funcHandles.end(),
+             OP_LOGE(ACLNN_ERR_INNER, "Failed to get function handle, tiling key %lu is not initialized, bin path: %s",
+                     tilingKey, binPath_.c_str()),
+             return nullptr);
+    return iter->second.GetVar();
+}
+
 void GetTaskInfoMultiKernelInfo(TaskInfo& info, const nlohmann::json& elem)
 {
     const string kernelType = elem["kernelType"].get<std::string>();

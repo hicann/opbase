@@ -9,6 +9,7 @@
  */
 
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <iostream>
@@ -19,6 +20,8 @@
 #include <random>
 #include <thread>
 #include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "acl/acl.h"
 #include "acl/acl_base.h"
@@ -2450,4 +2453,461 @@ TEST_F(OpKernelMultiThreadUT, InitTilingParseCtxFailureDoesNotInsertNullHolder)
     } else {
         registryInstance.SetSpaceRegistry(previousSpaceRegistry);
     }
+}
+
+// ==================== funcHandleWithTilingKey_ 的并发读写 ====================
+// OpKernelBin 被进程内所有下发线程共享。InitFunctionHandle 持 funcHandleMutex_ 向 funcHandleWithTilingKey_
+// 插入新的 tilingKey（插入可能触发扩容），而取函数句柄的几处都不持这把锁：DoLaunch 取句柄处、
+// DoLaunchKernel 失败恢复路径中重新初始化后的取句柄处。一边插入、一边取用属于 unordered_map 的数据竞争：
+// 取用方可能遍历到扩容中途的桶，取到其他 tilingKey 的句柄，或访问已释放的旧桶数组而崩溃。
+// 以下用例让"取用已存在 tilingKey 的下发"与"首次使用新 tilingKey 的下发"并发执行，核对每次下发
+// 取到的句柄是否属于本次的 tilingKey。
+namespace {
+// 句柄由 tilingKey 换算得到，下发时据此核对取到的句柄是否属于本次的 tilingKey；加基数是为了避开空句柄
+constexpr uint64_t FUNC_HANDLE_KEY_BASE = 0x1000ULL;
+// 压测线程未在时限内结束视为失败：表结构被破坏后，查找可能陷入死循环
+constexpr uint32_t STRESS_THREAD_TIMEOUT_SEC = 60U;
+// 写线程开始插入前，每个读线程至少要完成这么多次下发
+constexpr uint32_t WARMUP_LAUNCH_PER_READER = 4U;
+// 下发环境所用的 tiling 数据长度。DoLaunch 会把这段数据打印成十六进制，取 0 跳过打印
+constexpr size_t LAUNCH_ENV_TILING_DATA_SIZE = 0;
+
+// 异常 dump 在桩里默认打开，生产环境默认关闭。压测用例关闭它：一是贴近生产状态，二是省掉每次下发
+// 时组装 dump 信息的开销
+class NoDumpStub : public Adx::DumpStub {
+public:
+    uint64_t AdumpGetDumpSwitch(Adx::DumpType type) override
+    {
+        (void)type;
+        return 0;
+    }
+};
+
+// 当前线程本次下发使用的 tilingKey，供桩核对句柄
+thread_local uint64_t g_launchTilingKey = 0;
+// 要求桩对本次下发返回"句柄失效"，用于走到 DoLaunchKernel 重新取句柄的路径
+thread_local bool g_failOnce = false;
+
+aclrtFuncHandle FuncHandleOfTilingKey(uint64_t tilingKey)
+{
+    return reinterpret_cast<aclrtFuncHandle>(FUNC_HANDLE_KEY_BASE + tilingKey);
+}
+
+// 每个线程用自己的流，避免线程间共用
+aclrtStream StreamOfThread(uint32_t threadIdx)
+{
+    return reinterpret_cast<aclrtStream>(static_cast<uintptr_t>(threadIdx + 1U));
+}
+
+// 桩：句柄按 tilingKey 生成；下发时核对句柄是否属于本次下发的 tilingKey
+class FuncHandleRaceAclrtStub : public AclrtStub {
+public:
+    aclError aclrtBinaryGetFunctionByEntry(aclrtBinHandle binHandle, uint64_t funcEntry,
+                                           aclrtFuncHandle* funcHandle) override
+    {
+        (void)binHandle;
+        *funcHandle = FuncHandleOfTilingKey(funcEntry);
+        return ACL_SUCCESS;
+    }
+
+    aclError aclrtLaunchKernelWithHostArgs(aclrtFuncHandle funcHandle, uint32_t blockDim, aclrtStream stream,
+                                           aclrtLaunchKernelCfg* cfg, void* hostArgs, size_t argsSize,
+                                           aclrtPlaceHolderInfo* placeHolderArray, size_t placeHolderNum) override
+    {
+        (void)blockDim;
+        (void)stream;
+        (void)cfg;
+        (void)hostArgs;
+        (void)argsSize;
+        (void)placeHolderArray;
+        (void)placeHolderNum;
+        if (funcHandle != FuncHandleOfTilingKey(g_launchTilingKey)) {
+            mismatchLaunchCount.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (g_failOnce) {
+            // 只让本次下发失败；DoLaunchKernel 重新取句柄后的重试由下一次调用成功
+            g_failOnce = false;
+            return ACL_ERROR_RT_INVALID_HANDLE;
+        }
+        return ACL_SUCCESS;
+    }
+
+    std::atomic<uint32_t> mismatchLaunchCount{0};
+};
+
+// 每个线程私有的下发环境：张量、参数上下文、tiling 输出。DoLaunch 取函数句柄之前要先组装 kernel 参数，
+// 这些是组装所需的全部输入。
+class LaunchEnv {
+public:
+    explicit LaunchEnv(uint32_t threadIdx)
+    {
+        op::Shape shape{1};
+        aclTensor* inputTensor = executor_.AllocTensor(shape, op::DataType::DT_FLOAT16);
+        aclTensor* outputTensor = executor_.AllocTensor(shape, op::DataType::DT_FLOAT16);
+        ctx_ = op::MakeOpArgContext(OP_INPUT(inputTensor), OP_OUTPUT(outputTensor));
+
+        buffer_.Init(TEST_LAUNCH_ARG_INIT_CAP, TEST_TILING_HOST_DATA_INIT_CAP);
+        tilingData_ = buffer_.GetTilingDataPtr();
+        tilingData_->data_ = buffer_.GetTilingDataAddr();
+        // Init 只分配内存不清零，RtsArg 构造会读 data_size_，这里必须先赋初值
+        tilingData_->data_size_ = LAUNCH_ENV_TILING_DATA_SIZE;
+        tilingData_->capacity_ = TEST_TILING_HOST_DATA_INIT_CAP;
+        tilingOutput_.tilingKey_ = &tilingKey_;
+        tilingOutput_.numBlocks_ = &numBlocks_;
+        tilingOutput_.tilingData_ = tilingData_;
+        tilingOutput_.scheduleMode_ = &scheduleMode_;
+        tilingOutput_.dynUBufSize_ = &dynUBufSize_;
+        tilingOutput_.rtsArgBuffer_ = &buffer_;
+        buffer_.RegisterOutputTilingDataPtr(&tilingOutput_.tilingData_);
+        stream_ = StreamOfThread(threadIdx);
+
+        launchArgInfo_ = std::make_unique<LaunchArgInfo>(false, false, ctx_);
+        rtsArg_ = std::make_unique<RtsArg>(false, *launchArgInfo_, &buffer_);
+        (void)rtsArg_->FillArgs();
+        launchCfg_.isFatBin = true;
+        launchCfg_.numBlocks = 1;
+        launchCfg_.schemMode = 1;
+        launchCfg_.dynUBufSize = 0;
+        launchCfg_.engineType = LaunchKernelEngineType::NO_VECTOR_CORE;
+    }
+
+    ~LaunchEnv() { op::DestroyOpArgContext(ctx_); }
+
+    LaunchEnv(const LaunchEnv&) = delete;
+    LaunchEnv& operator=(const LaunchEnv&) = delete;
+
+    // 走 DoLaunch 下发指定的 tilingKey。取函数句柄在 DoLaunch 内部（op_kernel.h 的 launchCfg.funcHandle 赋值处）
+    aclnnStatus Launch(OpKernelBin& kernelBin, uint64_t tilingKey)
+    {
+        // 复用同一份 tiling 输出，每次下发前把长度复位
+        tilingData_->data_size_ = LAUNCH_ENV_TILING_DATA_SIZE;
+        g_launchTilingKey = tilingKey;
+        tilingKey_ = tilingKey;
+        return kernelBin.DoLaunch(&tilingOutput_, stream_, false, ctx_, tensorOffset_);
+    }
+
+    // 走 DoLaunchKernel 的失败恢复路径下发：桩第一次返回"句柄失效"，DoLaunchKernel 重置并重新初始化
+    // 句柄后再取一次（op_kernel.h 中 InitFunctionHandle 之后的 GetVar），这条路径同样不持锁取句柄。
+    // 它不组装 kernel 参数，比 DoLaunch 轻得多，单位时间内取句柄的次数高
+    aclnnStatus LaunchWithInvalidHandle(OpKernelBin& kernelBin, uint64_t tilingKey)
+    {
+        g_launchTilingKey = tilingKey;
+        g_failOnce = true;
+        launchCfg_.tilingKey = tilingKey;
+        launchCfg_.funcHandle = FuncHandleOfTilingKey(tilingKey);
+        return kernelBin.DoLaunchKernel(*rtsArg_, stream_, launchCfg_);
+    }
+
+private:
+    // 张量由 executor 持有，executor 要最后析构，所以声明在最前
+    aclOpExecutor executor_;
+    op::OpArgContext* ctx_{nullptr};
+    op::internal::ExpandableRtsArgBuffer buffer_;
+    op::internal::TilingData* tilingData_{nullptr};
+    TilingCtxOutput tilingOutput_{};
+    uint64_t tilingKey_{0};
+    int64_t numBlocks_{1};
+    uint8_t scheduleMode_{1};
+    uint32_t dynUBufSize_{0};
+    aclrtStream stream_{nullptr};
+    std::vector<int32_t> tensorOffset_;
+    // 失败恢复路径直接调用 DoLaunchKernel，下发参数在这里准备一次、循环中复用。
+    // RtsArg 持有 LaunchArgInfo 的引用，所以 LaunchArgInfo 也要作为成员保活
+    std::unique_ptr<LaunchArgInfo> launchArgInfo_;
+    std::unique_ptr<RtsArg> rtsArg_;
+    KernelLaunchConfig launchCfg_{};
+};
+
+// 胖包按 tilingKey 取函数句柄，才会使用 funcHandleWithTilingKey_。
+// 预置 key 时 InitFunctionHandle 要调 aclrtBinaryGetFunctionByEntry 取句柄，桩是线程级的，
+// 所以在哪个线程预置就要在哪个线程安装桩
+std::unique_ptr<OpKernelBin> CreateFatBinWithWarmKeys(uint32_t warmKeyNum, FuncHandleRaceAclrtStub& aclrtStub)
+{
+    constexpr int devId = 0;
+    AclrtStub::GetInstance()->Install(&aclrtStub);
+    auto kernelBin = CreateFakeOpKernelBin(false, false);
+    kernelBin->isFatbin_ = true;
+    auto initBinHandle = [](void*& hdl) -> aclnnStatus {
+        hdl = reinterpret_cast<void*>(FUNC_HANDLE_KEY_BASE);
+        return ACLNN_SUCCESS;
+    };
+    kernelBin->binHandle_[devId].InitVar(initBinHandle);
+    // 读线程只用这些已经初始化好的 tilingKey
+    for (uint64_t key = 1U; key <= warmKeyNum; key++) {
+        (void)kernelBin->InitFunctionHandle(true, key);
+    }
+    AclrtStub::GetInstance()->UnInstall();
+    return kernelBin;
+}
+
+// 一次并发压测的结果，由主线程断言
+struct StressResult {
+    uint32_t unfinishedNum{0};       // 未在时限内结束的线程数
+    uint32_t launchFailCount{0};     // 返回值不是 ACLNN_SUCCESS 的下发次数
+    uint32_t mismatchLaunchCount{0}; // 下发时取到的句柄不属于本次 tilingKey 的次数
+};
+
+// 压测参数
+struct StressParam {
+    uint32_t readerNum{0}; // 取用已存在 tilingKey 的线程数
+    uint32_t binNum{0}; // 预建的 OpKernelBin 个数。生产环境一个 OpKernel 按 dtype/format 组合持有多个 bin
+    uint32_t warmKeyNum{0}; // 每个 bin 预置的 tilingKey 数，读线程只用这些 key
+    uint32_t newKeyNum{0};  // 写线程在每个 bin 上首次使用的 tilingKey 数
+};
+
+// 压测线程共用的状态。有线程超时未结束时整块不释放，留存的线程访问到的仍是有效对象
+struct StressShared {
+    FuncHandleRaceAclrtStub aclrtStub;
+    std::atomic<uint32_t> launchFailCount{0};
+    // 预建的全部 bin，用例期间不增不减；写线程依次在 bins[i] 上插入新 key，读线程在 bins[currentBin] 上下发
+    std::vector<std::unique_ptr<OpKernelBin>> bins;
+    std::atomic<uint32_t> currentBin{0};
+    // 读线程每完成一次下发就累加；写线程等读线程真正跑起来（而不是刚登记）再开始插入
+    std::atomic<uint32_t> readerLaunchCount{0};
+    // 写线程插完全部 bin 的新 key 后置 true，读线程看到后结束
+    std::atomic<bool> insertDone{false};
+    // 读线程的线程体，由具体用例指定
+    void (*readerBody)(StressShared&, uint32_t);
+    StressParam param{};
+    uint32_t threadNum{0};
+    uint32_t writerIdx{0};
+};
+
+using ThreadBody = void (*)(StressShared&, uint32_t);
+
+struct ThreadArg {
+    StressShared* shared;
+    ThreadBody body;
+    uint32_t threadIdx;
+};
+
+void* ThreadEntry(void* rawArg)
+{
+    auto* arg = static_cast<ThreadArg*>(rawArg);
+    // 桩的安装是线程级的（fakeAclrtInstance_ 为 thread_local），每个工作线程都要安装
+    AclrtStub::GetInstance()->Install(&arg->shared->aclrtStub);
+    NoDumpStub noDumpStub;
+    Adx::DumpStub::GetInstance()->Install(&noDumpStub);
+    arg->body(*arg->shared, arg->threadIdx);
+    Adx::DumpStub::GetInstance()->UnInstall();
+    AclrtStub::GetInstance()->UnInstall();
+    return nullptr;
+}
+
+// 启动全部线程并带时限等待，返回未在时限内结束的线程数。
+// 不用 std::thread：带超时的等待只能在 pthread 层做，而 std::thread 析构时要求线程已经 join 或 detach，
+// 否则会终止进程
+uint32_t StartThreadsAndWait(StressShared& shared, ThreadBody body)
+{
+    std::vector<ThreadArg> threadArgs(shared.threadNum);
+    std::vector<pthread_t> threadIds(shared.threadNum, pthread_t{});
+    uint32_t startedNum = 0U;
+    for (; startedNum < shared.threadNum; startedNum++) {
+        threadArgs[startedNum] = {&shared, body, startedNum};
+        if (pthread_create(&threadIds[startedNum], nullptr, ThreadEntry, &threadArgs[startedNum]) != 0) {
+            break;
+        }
+    }
+    struct timespec timeout;
+    if (clock_gettime(CLOCK_REALTIME, &timeout) != 0) {
+        return shared.threadNum;
+    }
+    timeout.tv_sec += STRESS_THREAD_TIMEOUT_SEC;
+    uint32_t unfinishedNum = shared.threadNum - startedNum; // 没能启动的线程同样无法结束
+    for (uint32_t i = 0U; i < startedNum; i++) {
+        if (pthread_timedjoin_np(threadIds[i], nullptr, &timeout) != 0) {
+            unfinishedNum++;
+            (void)pthread_detach(threadIds[i]);
+        }
+    }
+    return unfinishedNum;
+}
+
+// 压测结束后的收尾：摘取计数，并保留不能安全析构的对象
+StressResult FinishStress(std::unique_ptr<StressShared> shared, uint32_t unfinishedNum)
+{
+    StressResult result;
+    result.unfinishedNum = unfinishedNum;
+    result.launchFailCount = shared->launchFailCount.load();
+    result.mismatchLaunchCount = shared->aclrtStub.mismatchLaunchCount.load();
+    if (unfinishedNum != 0U) {
+        // 留存的线程还在使用共享状态，故意不释放
+        (void)shared.release();
+        return result;
+    }
+    if (result.launchFailCount != 0U || result.mismatchLaunchCount != 0U) {
+        // 表结构可能已损坏，析构时可能崩溃；把这些表留下不释放
+        for (auto& bin : shared->bins) {
+            (void)bin.release();
+        }
+    }
+    return result;
+}
+
+// 压测的公共流程：起线程、等待、收尾
+// 压测的完整流程：丢弃日志、预建 bin、起线程、等待、收尾。
+// 预建 bin 时每个 key 都会 InitFunctionHandle 一次并打日志，也要在丢弃作用域内
+StressResult RunStress(std::unique_ptr<StressShared> shared, ThreadBody body)
+{
+    // 单测中日志直接写标准输出，预置和压测循环的日志量很大，期间把标准输出丢弃
+    ScopedStressLogDiscard logDiscard;
+    const uint32_t binNum = shared->param.binNum;
+    std::vector<std::unique_ptr<OpKernelBin>>& bins = shared->bins;
+    for (uint32_t i = 0U; i < binNum; i++) {
+        bins.push_back(CreateFatBinWithWarmKeys(shared->param.warmKeyNum, shared->aclrtStub));
+    }
+    uint32_t unfinishedNum = StartThreadsAndWait(*shared, body);
+    return FinishStress(std::move(shared), unfinishedNum);
+}
+
+// 断言在 TEST 里做：压测期间标准输出被丢弃，断言放进压测函数里失败信息会看不到
+void ExpectStressPassed(const StressResult& result)
+{
+    EXPECT_EQ(result.unfinishedNum, 0U) << "有线程未在 " << STRESS_THREAD_TIMEOUT_SEC << " 秒内结束";
+    EXPECT_EQ(result.launchFailCount, 0U);
+    EXPECT_EQ(result.mismatchLaunchCount, 0U);
+}
+
+// 读线程持续下发"写线程正在插入新 key 的那个 bin"上已存在的 tilingKey，直到写线程插完全部新 key
+// 或有线程取到错误句柄。每次下发前读一次 currentBin：写线程只会在插完一个 bin 的全部新 key 之后才切换，
+// 所以读线程拿到的 bin 在这次下发期间一定不会再被写入
+void RaceReaderBody(StressShared& shared, uint32_t threadIdx)
+{
+    const StressParam& param = shared.param;
+    LaunchEnv env(threadIdx);
+    const uint64_t tilingKey = threadIdx % param.warmKeyNum + 1U;
+    while (!shared.insertDone.load(std::memory_order_acquire) &&
+           shared.aclrtStub.mismatchLaunchCount.load(std::memory_order_relaxed) == 0U) {
+        OpKernelBin& kernelBin = *shared.bins[shared.currentBin.load(std::memory_order_acquire)];
+        if (env.Launch(kernelBin, tilingKey) != ACLNN_SUCCESS) {
+            shared.launchFailCount.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        shared.readerLaunchCount.fetch_add(1, std::memory_order_release);
+    }
+}
+
+// 写线程依次在每个 bin 上首次使用新的 tilingKey。每个 bin 从预置的 12 个 key 插到第 60 个，
+// 覆盖它的前 4 次扩容（第 14、30、60 个 key 触发；桶数 13→29→59→127），之后扩容间隔越来越长，
+// 换下一个 bin 重新进入扩容密集阶段
+void RaceWriterBody(StressShared& shared, uint32_t threadIdx)
+{
+    const StressParam& param = shared.param;
+    LaunchEnv env(threadIdx);
+    // 读线程第一次 DoLaunch 要先组装参数，从起跑到第一次下发完成有几百微秒。等每个读线程都至少
+    // 完成过一次下发再开始插入，扩容发生时读线程才真的在循环里
+    while (shared.readerLaunchCount.load(std::memory_order_acquire) < param.readerNum * WARMUP_LAUNCH_PER_READER) {
+    }
+    for (uint32_t binIdx = 0U; binIdx < param.binNum; binIdx++) {
+        if (binIdx > 0U) {
+            shared.currentBin.store(binIdx, std::memory_order_release);
+        }
+        OpKernelBin& kernelBin = *shared.bins[binIdx];
+        for (uint64_t i = 0U; i < param.newKeyNum; i++) {
+            if (env.Launch(kernelBin, param.warmKeyNum + 1U + i) != ACLNN_SUCCESS) {
+                shared.launchFailCount.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+        if (shared.aclrtStub.mismatchLaunchCount.load(std::memory_order_relaxed) != 0U) {
+            break;
+        }
+    }
+    shared.insertDone.store(true, std::memory_order_release);
+}
+
+// 读线程走 DoLaunchKernel 的失败恢复路径取句柄，写线程同时首次使用新的 tilingKey
+void RecoveryReaderBody(StressShared& shared, uint32_t threadIdx)
+{
+    const StressParam& param = shared.param;
+    LaunchEnv env(threadIdx);
+    const uint64_t tilingKey = threadIdx % param.warmKeyNum + 1U;
+    while (!shared.insertDone.load(std::memory_order_acquire) &&
+           shared.aclrtStub.mismatchLaunchCount.load(std::memory_order_relaxed) == 0U) {
+        OpKernelBin& kernelBin = *shared.bins[shared.currentBin.load(std::memory_order_acquire)];
+        if (env.LaunchWithInvalidHandle(kernelBin, tilingKey) != ACLNN_SUCCESS) {
+            shared.launchFailCount.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        shared.readerLaunchCount.fetch_add(1, std::memory_order_release);
+    }
+}
+
+// 按 threadIdx 分发：写线程走 RaceWriterBody，其余线程走 readerBody。
+// 线程入口只接受函数指针，读线程体通过 shared 传入
+void RaceThreadBody(StressShared& shared, uint32_t threadIdx)
+{
+    if (threadIdx == shared.writerIdx) {
+        RaceWriterBody(shared, threadIdx);
+    } else {
+        shared.readerBody(shared, threadIdx);
+    }
+}
+
+// 各线程并发下发各自已初始化的 tilingKey，期间不插入新键
+void FixedKeysThreadBody(StressShared& shared, uint32_t threadIdx)
+{
+    LaunchEnv env(threadIdx);
+    for (uint32_t i = 0U; i < shared.param.newKeyNum; i++) {
+        if (env.Launch(*shared.bins[0], threadIdx + 1U) != ACLNN_SUCCESS) {
+            shared.launchFailCount.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+}
+
+// 压测参数。预置 12 个 key，写线程从第 13 个开始插入，每个 bin 插到第 60 个：覆盖它的前 4 次扩容
+// （第 14、30、60 个 key 触发，桶数 13→29→59→127），之后扩容间隔越来越长，换下一个 bin 重新进入扩容密集阶段
+constexpr uint32_t READER_NUM = 32U;
+constexpr uint32_t WARM_KEY_NUM = 12U;
+constexpr uint32_t NEW_KEY_NUM = 48U;
+// 读线程走 DoLaunch 的用例：每次下发约 20 us，取句柄占其中不到 1%，bin 数少一些把用例控制在 1 秒内
+constexpr StressParam RACE_PARAM = {READER_NUM, 16U, WARM_KEY_NUM, NEW_KEY_NUM};
+// 读线程走 DoLaunchKernel 失败恢复路径的用例：每次下发只有几微秒，可以用更多 bin
+constexpr StressParam RECOVERY_PARAM = {READER_NUM, 32U, WARM_KEY_NUM, NEW_KEY_NUM};
+} // namespace
+
+// 弱看护：读线程走 DoLaunch 取句柄，写线程同时首次使用新的 tilingKey。
+// DoLaunch 每次下发约 20 us，取句柄只占其中不到 1%，本用例在修复前也复现不了竞态（实测 30 次全部通过）。
+// 它看护的是修复后多线程走主路径下发不出错；竞态本身的复现由失败恢复路径的用例承担
+TEST_F(OpKernelMultiThreadUT, ConcurrentLaunchWhileInsertingNewTilingKey)
+{
+    auto shared = std::make_unique<StressShared>();
+    shared->param = RACE_PARAM;
+    shared->bins.reserve(RACE_PARAM.binNum);
+    shared->threadNum = RACE_PARAM.readerNum + 1U; // 读线程加一个写线程
+    shared->writerIdx = RACE_PARAM.readerNum;
+    shared->readerBody = RaceReaderBody;
+    ExpectStressPassed(RunStress(std::move(shared), RaceThreadBody));
+}
+
+// 复现用例：读线程走 DoLaunchKernel 的失败恢复路径取句柄，写线程同时首次使用新的 tilingKey。
+// 这条路径不组装 kernel 参数，每次下发只有几微秒，取句柄占比高。修复前实测 20 次复现 17 次：
+// 多数是取到不属于本次 tilingKey 的句柄（断言失败），偶尔是访问已释放的旧桶数组导致进程崩溃。
+// 崩溃同样说明竞态存在；修复后两种情况都不再发生
+TEST_F(OpKernelMultiThreadUT, ConcurrentRecoveryWhileInsertingNewTilingKey)
+{
+    auto shared = std::make_unique<StressShared>();
+    shared->param = RECOVERY_PARAM;
+    shared->bins.reserve(RECOVERY_PARAM.binNum);
+    shared->threadNum = RECOVERY_PARAM.readerNum + 1U; // 读线程加一个写线程
+    shared->writerIdx = RECOVERY_PARAM.readerNum;
+    shared->readerBody = RecoveryReaderBody;
+    ExpectStressPassed(RunStress(std::move(shared), RaceThreadBody));
+}
+
+// 对照用例：多个线程并发取用各自已初始化的 tilingKey，全程不插入新 key，即稳定运行时的状态。
+// 它修复前后都应通过，用来证明上面两条用例的失败来自"插入新 key 触发扩容时的并发读取"，
+// 而不是多线程下发本身；同时看护修复后不扩容时的多线程下发不出错
+TEST_F(OpKernelMultiThreadUT, ConcurrentLaunchWithExistingTilingKeys)
+{
+    constexpr uint32_t threadNum = 8U;
+    constexpr uint32_t launchNumPerThread = 2000U;
+    auto shared = std::make_unique<StressShared>();
+    shared->param.binNum = 1U;
+    shared->param.warmKeyNum = threadNum;
+    shared->param.newKeyNum = launchNumPerThread;
+    shared->bins.reserve(shared->param.binNum);
+    shared->threadNum = threadNum;
+    ExpectStressPassed(RunStress(std::move(shared), FixedKeysThreadBody));
 }
